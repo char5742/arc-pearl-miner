@@ -1,0 +1,170 @@
+Apache-2.0 §4(b) Modification Notice
+Original work: Intel oneDNN / gemmstone (Copyright Intel Corporation and oneDNN contributors, Apache-2.0)
+Modified by: char5742 (2026) for arc-pearl-miner
+Summary of modifications:
+  - generator/pieces/case5_blake3.cxx: Xe2 early MSB jackpot rejection (ARC_EARLY_JUDGE) and deferred coordinate derivation overlapping args A64 load.
+  - generator/pieces/case5_tile_xor.cxx: Enable CASE5_XOR_GATHER_LATE by default on Xe2.
+
+diff --git a/generator/pieces/case5_blake3.cxx b/generator/pieces/case5_blake3.cxx
+index 3d680a4..0c96287 100644
+--- a/generator/pieces/case5_blake3.cxx
++++ b/generator/pieces/case5_blake3.cxx
+@@ -1367,11 +1367,15 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+         const auto foundFlag = state.inputs.tileXor, blake3Out = state.inputs.blake3Out;
+         emov(1, hdrQ[0].uq(0), state.inputs.tileXor, strategy, state);
+         load(1, args, block(D32, int(kCoopBufLoadBytes) / 4), A64, hdrQ);
+-        // Xe2: the N tiles' coordinates as N-lane vectors (lane fi = sub-tile fi) instead of a per-tile
+-        // loop of single-lane instructions (~10 per tile, which on the B580 issue while the XMX idles).
+-        // CASE5_B3_VCOORDS=0 keeps the loop.
++        // Early MSB rejection on Xe2 production judge path (ARC_EARLY_JUDGE=0 disables):
++        // skip dead sidG / speculative coordG before BLAKE3 (allowing emitTranspose8x16Xe2 to overlap
++        // the args A64 load) and branch out immediately when no lane satisfies digest[7] <= bound[7],
++        // skipping words 0..6 compare, coordinate derivation, and both predicated A64 stores on >99.999% of tiles.
++        const char *ejEnv = std::getenv("ARC_EARLY_JUDGE");
++        const bool earlyJudge = hw >= HW::Xe2 && judge && !audit && !digestOut && N <= 8 && 2 * N <= dpg
++                && !(ejEnv && ejEnv[0] == '0');
+         const char *vcEnv = std::getenv("CASE5_B3_VCOORDS");
+-        if (hw >= HW::Xe2 && N <= 8 && 2 * N <= dpg && !(vcEnv && vcEnv[0] == '0')) {
++        auto emitCoordsVec = [&](bool computeSid) {
+             GRF lr = state.ra.alloc(), lc = state.ra.alloc(), lanes = state.ra.alloc();
+             uint8_t sr[8], sc[8];
+             for (int fi = 0; fi < 8; fi++) {
+@@ -1386,7 +1390,9 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+             mulConstant(1, lanes.ud(13), state.tileXorCol, subGridN);
+             add(N, lr.ud(0)(1), lanes.uw(0)(1), lanes.ud(12));
+             add(N, lc.ud(0)(1), lanes.uw(8)(1), lanes.ud(13));
+-            emad(N, sidG.ud(0)(1), lc.ud(0)(1), lr.ud(0)(1), tileCols, strategy, state);   // spatial ids
++            if (computeSid) {
++                emad(N, sidG.ud(0)(1), lc.ud(0)(1), lr.ud(0)(1), tileCols, strategy, state);   // spatial ids
++            }
+             if (judge) {
+                 add(N, lr.ud(0)(1), lr.ud(0)(1), trBase);
+                 add(N, lc.ud(0)(1), lc.ud(0)(1), tcBase);
+@@ -1396,24 +1402,29 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+             state.ra.safeRelease(lanes);
+             state.ra.safeRelease(lc);
+             state.ra.safeRelease(lr);
+-        } else {
+-            GRF lr = state.ra.alloc(), lc = state.ra.alloc();
+-            for (int fi = 0; fi < N; fi++) {
+-                const int sr = fi / subGridN, sc = fi % subGridN;
+-                mulConstant(1, lr.ud(0), state.tileXorRow, subGridM);
+-                if (sr) add(1, lr.ud(0), lr.ud(0), uint16_t(sr));
+-                mulConstant(1, lc.ud(0), state.tileXorCol, subGridN);
+-                if (sc) add(1, lc.ud(0), lc.ud(0), uint16_t(sc));
+-                emad(1, sidG.ud(fi), lc.ud(0), lr.ud(0), tileCols, strategy, state);  // spatial id
+-                if (judge) {
+-                    add(1, lr.ud(0), lr.ud(0), trBase);
+-                    add(1, lc.ud(0), lc.ud(0), tcBase);
++        };
++        if (!earlyJudge) {
++            if (hw >= HW::Xe2 && N <= 8 && 2 * N <= dpg && !(vcEnv && vcEnv[0] == '0')) {
++                emitCoordsVec(true);
++            } else {
++                GRF lr = state.ra.alloc(), lc = state.ra.alloc();
++                for (int fi = 0; fi < N; fi++) {
++                    const int sr = fi / subGridN, sc = fi % subGridN;
++                    mulConstant(1, lr.ud(0), state.tileXorRow, subGridM);
++                    if (sr) add(1, lr.ud(0), lr.ud(0), uint16_t(sr));
++                    mulConstant(1, lc.ud(0), state.tileXorCol, subGridN);
++                    if (sc) add(1, lc.ud(0), lc.ud(0), uint16_t(sc));
++                    emad(1, sidG.ud(fi), lc.ud(0), lr.ud(0), tileCols, strategy, state);  // spatial id
++                    if (judge) {
++                        add(1, lr.ud(0), lr.ud(0), trBase);
++                        add(1, lc.ud(0), lc.ud(0), tcBase);
++                    }
++                    mulConstant(1, coordG[(2 * fi) / dpg].ud((2 * fi) % dpg), lr.ud(0), hashMr);          // t_rows
++                    mulConstant(1, coordG[(2 * fi + 1) / dpg].ud((2 * fi + 1) % dpg), lc.ud(0), hashNr);  // t_cols
+                 }
+-                mulConstant(1, coordG[(2 * fi) / dpg].ud((2 * fi) % dpg), lr.ud(0), hashMr);          // t_rows
+-                mulConstant(1, coordG[(2 * fi + 1) / dpg].ud((2 * fi + 1) % dpg), lc.ud(0), hashNr);  // t_cols
++                state.ra.safeRelease(lc);
++                state.ra.safeRelease(lr);
+             }
+-            state.ra.safeRelease(lc);
+-            state.ra.safeRelease(lr);
+         }
+         if (audit) {
+             // owner copy of each message: tile_xor + 4096 + tile_count*32 + sid*64
+@@ -1575,6 +1586,14 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+                 }
+             }
+             if (judge) {
++                Label lJudgeDone;
++                if (earlyJudge) {
++                    // Fast MSB rejection: unless at least one lane has digest[7] <= bound[7], no lane can win.
++                    cmp(N | le | f1[0], null.ud(), DW(7), ARG(7));
++                    mov(1, scal.uw(2), f1[0]);
++                    and_(1 | ze | f0[1], null.uw(), scal.uw(2), scal.uw(0));
++                    jmpi(1 | f0[1], lJudgeDone);
++                }
+                 // beats = digest < bound lexicographically from word 7 down, equal counts as a hit
+                 mov(1, scal.uw(1), scal.uw(0));
+                 for (int w = 0; w < kBlake3DigestWords; w++) {
+@@ -1588,19 +1607,30 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+                 and_(1, scal.uw(1), scal.uw(1), scal.uw(0));
+                 mov(1, f0[1], scal.uw(1));
+                 if (xe2Stores) {
+-                    // dtmp.ud(0..1) = coordinates of the highest winning lane, dtmp.ud(2) = 1; then, if any
+-                    // lane won, found = 1 and the coordinates, each with one SIMD1 block store.
++                    if (earlyJudge) {
++                        cmp(1 | eq | f0[1], null.uw(), scal.uw(1), uint16_t(0));
++                        jmpi(1 | f0[1], lJudgeDone);
++                        emitCoordsVec(false);
++                    }
++                    // dtmp.ud(0..1) = coordinates of the highest winning lane, ones = 1; write found + coords.
+                     for (int fi = 0; fi < N; fi++) {
+                         and_(1 | nz | f1[0], null.uw(), scal.uw(1), uint16_t(1u << fi));
+                         mov(1 | f1[0], dtmp.ud(0), coordG[(2 * fi) / dpg].ud((2 * fi) % dpg));
+                         mov(1 | f1[0], dtmp.ud(1), coordG[(2 * fi + 1) / dpg].ud((2 * fi + 1) % dpg));
+                     }
+                     mov(1, ones[0].ud(0), uint32_t(1));
+-                    cmp(1 | ne | f0[1], null.uw(), scal.uw(1), uint16_t(0));
+-                    eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundFlagOff), strategy, state);
+-                    store(1 | f0[1], block(D32, 1), A64, GRFRange(hdr64.getBase(), 1), GRFRange(ones.getBase(), 1));
+-                    eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundCoordsOff), strategy, state);
+-                    store(1 | f0[1], block(D32, 2), A64, GRFRange(hdr64.getBase(), 1), GRFRange(dtmp.getBase(), 1));
++                    if (earlyJudge) {
++                        eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundFlagOff), strategy, state);
++                        store(1, block(D32, 1), A64, GRFRange(hdr64.getBase(), 1), GRFRange(ones.getBase(), 1));
++                        eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundCoordsOff), strategy, state);
++                        store(1, block(D32, 2), A64, GRFRange(hdr64.getBase(), 1), GRFRange(dtmp.getBase(), 1));
++                    } else {
++                        cmp(1 | ne | f0[1], null.uw(), scal.uw(1), uint16_t(0));
++                        eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundFlagOff), strategy, state);
++                        store(1 | f0[1], block(D32, 1), A64, GRFRange(hdr64.getBase(), 1), GRFRange(ones.getBase(), 1));
++                        eadd(1, hdr64[0].uq(0), foundFlag, uint32_t(kJackpotFoundCoordsOff), strategy, state);
++                        store(1 | f0[1], block(D32, 2), A64, GRFRange(hdr64.getBase(), 1), GRFRange(dtmp.getBase(), 1));
++                    }
+                 } else {
+                 mov(SE, ones[0].ud(), uint32_t(1));
+                 eadd(SE, hdr64[0].uq(), foundFlag, uint32_t(kJackpotFoundFlagOff), strategy, state);
+@@ -1608,6 +1638,9 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+                 eadd(SE, hdr64[0].uq(), foundFlag, uint32_t(kJackpotFoundCoordsOff), strategy, state);
+                 storeD64(f0[1], hdr64[0], coordG[0]);    // one winner's (t_rows, t_cols)
+                 }
++                if (earlyJudge) {
++                    mark(lJudgeDone);
++                }
+             }
+             state.ra.safeRelease(hdrS);
+             state.ra.safeRelease(dtmp);
+diff --git a/generator/pieces/case5_tile_xor.cxx b/generator/pieces/case5_tile_xor.cxx
+index 49ccbf8..fc4970b 100644
+--- a/generator/pieces/case5_tile_xor.cxx
++++ b/generator/pieces/case5_tile_xor.cxx
+@@ -2346,10 +2346,10 @@ void Generator<hw>::gemmCase5TileXorChainHook(const GEMMProblem &problem, const
+         mark(lSkip);
+     }
+ 
+-    // CASE5_XOR_GATHER_LATE=1: the reduction / line update / store move from the pass-0 boundary of
+-    // the first step (where the bottom-rows fold already sits) to its last-pass boundary, so the two
+-    // clusters overlap different dpas chains. Phase-A threads only (phase B gathers at the step end).
+-    const bool gatherLate = (case5EnvOn("CASE5_XOR_GATHER_LATE", false) || gatherStep1) && !singlePass
++    // CASE5_XOR_GATHER_LATE (default on for Xe2): move the milestone reduction / line update / store from
++    // the pass-0 boundary of the first step (where the bottom-rows fold already sits) to its last-pass
++    // boundary, so the two ALU clusters overlap different dpas chains. Phase-A threads only.
++    const bool gatherLate = (case5EnvOn("CASE5_XOR_GATHER_LATE", hw >= HW::Xe2) || gatherStep1) && !singlePass
+             && state.tileXorPhaseMode == 0;
+     // CASE5_XOR_NOBRANCH (default on for Xe2): see the first-step boundary below. Needs the tile-major line buffers with a
+     // block of at least two milestones (the garbage word of the first milestone must never be flushed)
