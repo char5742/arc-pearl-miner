@@ -38,6 +38,8 @@ Each replay followed the full scans with nine job changes. Short synthetic jobs 
 
 The separate historical-target run used compact difficulty `0x1a07fff8`, matching the unscaled share target from the archived jobs through height 155769. The candidate produced a valid proof on the 113th attempt at that target. The verifier accepted the original synthetic header and rejected the altered header. A single hit does not estimate the long-run rate.
 
+The [two-step DPAS experiment](xe2-budget.md) separately tests whether direct 4-bit or 8-bit repacking could halve the main dot-product steps. It runs on the CPU and does not change the measured miner.
+
 ## Algorithm and assumptions
 
 - Four signed noise bytes in [−16,47] are biased with XOR 0x80. Each packed difference plus 64 fits in [1,127]. A 4×4 byte transpose lets a single pair of table reads supply four rows. The A and B writers follow the different packed layouts.
