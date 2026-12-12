@@ -22,8 +22,8 @@
 #include "pieces/gemm_microkernel.cxx"
 #include "pieces/gemm_setup.cxx"
 #include "pieces/gemm.cxx"
-#include "pieces/case5_tile_xor.cxx"
-#include "pieces/case5_blake3.cxx"
+#include "arc_pieces/case5_tile_xor.cxx"
+#include "arc_pieces/case5_blake3.cxx"
 #include "pieces/k_loop_setup.cxx"
 #include "pieces/k_loop.cxx"
 #include "pieces/layout_setup.cxx"
@@ -40,7 +40,7 @@
 #include "pieces/state_utils.cxx"
 #include "pieces/stream_k.cxx"
 #include "pieces/tlb_warmup.cxx"
-#include "pieces/walk_orders.cxx"
+#include "arc_pieces/walk_orders.cxx"
 #include "pieces/quantization.cxx"
 
 GEMMSTONE_NAMESPACE_START

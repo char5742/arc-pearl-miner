@@ -32,6 +32,10 @@ if(BUILD_TESTING)
     add_executable(cp_cli_test tests/cp_cli_test.cpp)
     target_include_directories(cp_cli_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME cp_cli COMMAND cp_cli_test)
+
+    add_executable(arc_panels_test tests/arc_panels_test.cpp)
+    target_include_directories(arc_panels_test PRIVATE src/onednn)
+    add_test(NAME arc_panels COMMAND arc_panels_test)
 endif()
 
 # BLAKE3 (fetched into third_party/blake3 by build.ps1)
@@ -103,6 +107,27 @@ if(NOT EXISTS "${_ONEDNN_KERNEL_DB}" OR NOT EXISTS "${_ONEDNN_PROBLEM_HPP}")
 endif()
 file(GLOB _GEMMSTONE_PIECE_SOURCES CONFIGURE_DEPENDS "${_GEMMSTONE_ROOT}/generator/pieces/*.cpp")
 
+# Keep a vendored tree with the original Arc patch usable for A/B builds.
+# Only the generator TU sees the second patch, applied to private build copies.
+find_package(Git REQUIRED)
+set(_arc_pieces "${CMAKE_CURRENT_BINARY_DIR}/arc_pieces")
+set(_arc_patch "${_ONEDNN_DIR}/patches/xe2_word_major.patch")
+file(MAKE_DIRECTORY "${_arc_pieces}")
+foreach(_piece case5_tile_xor.cxx case5_blake3.cxx walk_orders.cxx)
+    configure_file("${_GEMMSTONE_ROOT}/generator/pieces/${_piece}" "${_arc_pieces}/${_piece}" COPYONLY)
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_arc_patch}")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+        "${GIT_EXECUTABLE}" apply --no-index --ignore-whitespace "${_arc_patch}"
+    WORKING_DIRECTORY "${_arc_pieces}" RESULT_VARIABLE _arc_patch_rc)
+file(STRINGS "${_arc_pieces}/case5_tile_xor.cxx" _arc_gather REGEX "^bool arcWordMajorEligible")
+file(STRINGS "${_arc_pieces}/case5_blake3.cxx" _arc_hash REGEX "const bool direct = arcWordMajor")
+file(STRINGS "${_arc_pieces}/walk_orders.cxx" _arc_walk REGEX "A zero slice is reserved for Xe2")
+if(NOT _arc_patch_rc EQUAL 0 OR NOT _arc_gather OR NOT _arc_hash OR NOT _arc_walk)
+    message(FATAL_ERROR "Failed to apply the Xe2 word-major patch to the pinned gemmstone sources")
+endif()
+
 set(ARC_MINER_SOURCES
     src/common/main.cpp
     src/common/cp_options.cpp
@@ -153,6 +178,8 @@ target_include_directories(arc-pearl-miner PRIVATE
     ${_GEMMSTONE_ROOT}
     ${_GEMMSTONE_ROOT}/include
     ${_GEMMSTONE_ROOT}/generator
+    ${_GEMMSTONE_ROOT}/generator/pieces
+    ${CMAKE_CURRENT_BINARY_DIR}
     ${_ONEDNN_DIR}/third_party/ngen
     ${B3_DIR}
 )
@@ -175,6 +202,29 @@ target_compile_definitions(arc-pearl-miner PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
 target_link_libraries(arc-pearl-miner PRIVATE OpenCL::OpenCL)
+
+if(BUILD_TESTING)
+    find_program(LEAN_EXECUTABLE NAMES lean)
+    if(LEAN_EXECUTABLE)
+        foreach(proof PackedNoise Xe2Fold Strip8)
+            add_test(NAME lean_${proof} COMMAND "${LEAN_EXECUTABLE}" -DwarningAsError=true
+                "${CMAKE_SOURCE_DIR}/formal/${proof}.lean")
+            set_tests_properties(lean_${proof} PROPERTIES FAIL_REGULAR_EXPRESSION "sorryAx;_native\\.")
+        endforeach()
+    endif()
+
+    option(ARC_GPU_TESTS "Run offline verification on an Intel Arc B570 (miner device 0)" OFF)
+    if(ARC_GPU_TESTS)
+        add_executable(arc_pack_test tests/arc_pack_test.cpp src/opencl/opencl_context.cpp)
+        target_include_directories(arc_pack_test PRIVATE src/opencl)
+        target_link_libraries(arc_pack_test PRIVATE OpenCL::OpenCL)
+        add_test(NAME arc_pack COMMAND arc_pack_test B570 8192 5 "${CMAKE_SOURCE_DIR}/src/opencl/kernels")
+        add_test(NAME arc_fold COMMAND "${CMAKE_COMMAND}" "-DMINER=$<TARGET_FILE:arc-pearl-miner>"
+            -P "${CMAKE_SOURCE_DIR}/tests/xe2_fold.cmake")
+        set_tests_properties(arc_fold PROPERTIES
+            ENVIRONMENT "CASE5_COOP_AUDIT=1;CP_OCL_PREP_CHECK=1;ARC_CPU_FOLD_AUDIT=1;CASE5_DEBUG_RA=1;CASE5_DEBUG_LAUNCH=1")
+    endif()
+endif()
 
 add_custom_command(TARGET arc-pearl-miner POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:arc-pearl-miner>/kernels"

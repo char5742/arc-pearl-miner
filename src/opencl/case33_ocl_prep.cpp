@@ -751,9 +751,9 @@ bool Case33OclPrep::noisy_matrix_a_packed_(cl_mem out, cl_mem signal, int rows, 
         const char *v = std::getenv("ARC_FAST_PACK32");
         return !(v && v[0] == '0');
     }();
-    const bool fast_p32_const = fast_pack32_env && k_noisy_a_packed32_const_ && const_sig_ != 0 &&
-                                P == 32 && tR == 16 && tC == 32 && (K % 32) == 0;
-    const int unit = p16 ? 64 * 4 : (fast_p32_const ? 32 : 64); /* NPA_UNROLL default for the 16-row kernel */
+    const bool fast_p32_const = fast_pack32_env && k_noisy_a_packed32_const_ && const_sig_ == 64 &&
+                                P == 32 && tR == 16 && tC == 32 && (K % 128) == 0;
+    const int unit = p16 ? 64 * 4 : (fast_p32_const ? 128 : 64); /* NPA_UNROLL default for the 16-row kernel */
     cl_kernel kern = p16 ? k_noisy_a_packed_
                          : (fast_p32_const ? k_noisy_a_packed32_const_ : k_noisy_a_packed_any_);
     if (!ready_ || !out || !signal || !kern || P <= 0 || P > 64 || rows <= 0 || rows % P != 0 ||

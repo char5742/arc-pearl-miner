@@ -14,6 +14,19 @@
 
 namespace case5_walk {
 
+// The Xe2 JIT reserves bslice=0 for a fixed-width walk. On all other grids
+// use gemmstone's general decoder. See formal/Strip8.lean for the inverse.
+inline int strip8_shift(uint32_t rows, uint32_t cols) {
+    if (!rows || (rows & (rows - 1)) || rows >= 65536 || cols < 16 || cols >= 65536 || cols % 8)
+        return -1;
+    int shift = 0;
+    while (rows > 1) {
+        rows >>= 1;
+        ++shift;
+    }
+    return shift;
+}
+
 struct BoustrophedonPair {
     int32_t slice = 0;
     int32_t thresh = 0;

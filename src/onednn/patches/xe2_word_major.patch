@@ -1,0 +1,221 @@
+Apache-2.0 section 4(b) modification notice
+Original work: Intel oneDNN / gemmstone and contributors (Apache-2.0).
+Modified for arc-pearl-miner: Xe2 SIMD word-major fold and fixed-width work-group walk.
+
+diff --git a/case5_blake3.cxx b/case5_blake3.cxx
+index 6a7447d..fe7a0c1 100644
+--- a/case5_blake3.cxx
++++ b/case5_blake3.cxx
+@@ -1367,6 +1367,15 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+         const auto foundFlag = state.inputs.tileXor, blake3Out = state.inputs.blake3Out;
+         emov(1, hdrQ[0].uq(0), state.inputs.tileXor, strategy, state);
+         load(1, args, block(D32, int(kCoopBufLoadBytes) / 4), A64, hdrQ);
++        // The two K=4096 blocks are already in paired BLAKE3 order.
++        // Fold the blocks once while the argument load is outstanding.
++        const bool direct = arcWordMajor(hw, problem, state);
++        if (direct) {
++            for (int i = 0; i < 8; ++i)
++                rol(16, state.tileXorFoldAcc[i].ud(), state.tileXorFoldAcc[i].ud(), uint16_t(13));
++            for (int i = 0; i < 8; ++i)
++                xor_(16, state.tileXorFoldAcc[i].ud(), state.tileXorFoldAcc[i].ud(), state.tileXorLineBuf[i].ud());
++        }
+         // Early MSB rejection on Xe2 production judge path (ARC_EARLY_JUDGE=0 disables):
+         // skip dead sidG / speculative coordG before BLAKE3 (allowing emitTranspose8x16Xe2 to overlap
+         // the args A64 load) and branch out immediately when no lane satisfies digest[7] <= bound[7],
+@@ -1436,7 +1445,14 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+                 shl(1, aoff.ud(1), sidG.ud(fi), uint16_t(6));
+                 add(1, aoff.ud(1), aoff.ud(1), aoff.ud(0));
+                 eadd(1, ahdr[0].uq(0), state.inputs.tileXor, aoff.ud(1), strategy, state);
+-                store(1, block(D32, 16), A64, ahdr, GRFRange(state.tileXorFoldAcc.getBase() + fi * accGrfs, accGrfs));
++                if (direct) {
++                    // The independent audit consumes the original tile-major wire format.
++                    for (int w = 0; w < 16; ++w)
++                        mov(1, state.tileXorLineBuf[0].ud(w), state.tileXorFoldAcc[w / 2].ud((w % 2) * 8 + fi));
++                    store(1, block(D32, 16), A64, ahdr, GRFRange(state.tileXorLineBuf.getBase(), 1));
++                } else {
++                    store(1, block(D32, 16), A64, ahdr, GRFRange(state.tileXorFoldAcc.getBase() + fi * accGrfs, accGrfs));
++                }
+             }
+             state.ra.safeRelease(aoff);
+             state.ra.safeRelease(ahdr);
+@@ -1449,7 +1465,7 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+             const bool paired = hw >= HW::Xe2 && dpg == 16 && N == 8 && accGrfs == 1
+                     && !(pairedEnv && pairedEnv[0] == '0');
+             GRFRange v, tmp, st, dg;
+-            GRFRange P = state.ra.alloc_range(16 / wpg);
++            GRFRange P = direct ? state.tileXorFoldAcc : state.ra.alloc_range(16 / wpg);
+             if (paired) {
+                 st = state.ra.alloc_range(20);
+                 dg = state.ra.alloc_range(4);
+@@ -1500,7 +1516,9 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+             // passes (emitTranspose8x16Xe2; CASE5_B3_TRANSPOSE=8 for SIMD8 passes, =1 for the dword movs).
+             const char *trEnv = std::getenv("CASE5_B3_TRANSPOSE");
+             const int trE = trEnv ? std::atoi(trEnv) : 16;
+-            if (paired && (trE == 8 || trE == 16)) {
++            if (direct) {
++                // P aliases the folded words.
++            } else if (paired && (trE == 8 || trE == 16)) {
+                 GRFRange t1 = state.ra.alloc_range(8), t2 = state.ra.alloc_range(8);
+                 emitTranspose8x16Xe2(*this, GRFRange(state.tileXorFoldAcc.getBase(), 8), t1, t2, P, trE);
+                 state.ra.safeRelease(t2);
+@@ -1649,7 +1667,7 @@ void Generator<hw>::gemmCase5TileXorJackpotCoop(const GEMMProblem &problem, cons
+             state.ra.safeRelease(ones);
+             state.ra.safeRelease(hdr64);
+             if (tmp.isValid()) state.ra.safeRelease(tmp);
+-            state.ra.safeRelease(P);
++            if (!direct) state.ra.safeRelease(P);
+             if (v.isValid()) state.ra.safeRelease(v);
+             if (dg.isValid()) state.ra.safeRelease(dg);
+             if (st.isValid()) state.ra.safeRelease(st);
+diff --git a/case5_tile_xor.cxx b/case5_tile_xor.cxx
+index 8b0eee2..d551bc9 100644
+--- a/case5_tile_xor.cxx
++++ b/case5_tile_xor.cxx
+@@ -40,6 +40,23 @@ bool g_c5FoldRecord = false;
+ int g_c5FoldChain = 0, g_c5FoldChainNext = 0;
+ std::vector<Case5FoldOp> g_c5FoldOps;
+ bool case5EnvOn(const char *name, bool def) { const char *v = std::getenv(name); return v ? v[0] != '0' : def; }
++
++// One fused Xe2 thread owns eight tiles. At K=4096 its two 16-word
++// blocks fit in the existing register budget, in BLAKE3 lane order.
++bool arcWordMajorEligible(HW hw, const GEMMProblem &p) {
++    return hw == HW::Xe2 && p.case5JackpotCoop && !p.case5JackpotCoopSlm
++            && p.case5TileXorFold16 && p.case5TileXorInterleaved && !p.case5TileXorAccSlm
++            && p.case5XorMaxMilestones == 32 && p.case5XorLayout == 2
++            && p.case5XorSubGridM * p.case5XorSubGridN == 8
++            && case5EnvOn("CASE5_B3_PAIRED", true) && case5EnvOn("CASE5_XOR_LINE_IDX", true)
++            && case5EnvOn("ARC_WORD_MAJOR", true);
++}
++
++bool arcWordMajor(HW hw, const GEMMProblem &p, const GEMMState &s) {
++    return arcWordMajorEligible(hw, p) && s.tileXorLineBlock == 16
++            && s.tileXorFoldAcc.isValid() && s.tileXorLineBuf.isValid()
++            && s.tileXorLineBuf.getBase() == s.tileXorFoldAcc.getBase() + 8;
++}
+ // CASE5_XOR_SPREAD=n (Xe2 experiment): a fold is not emitted as one block at the chain boundary but
+ // queued (round-robin order), and outerProductSystolic emits n of its ops after every dpas it issues
+ // during the following row pass (such a dpas is not marked {Atomic}); the hook that needs the fold
+@@ -518,8 +535,18 @@ void Generator<hw>::gemmCase5TileXorAlloc(const GEMMProblem &problem, const GEMM
+         // the gather below.
+         const bool lineIdx = GRF::bytes(hw) == 64 && case5EnvOn("CASE5_XOR_LINE_IDX", true) && B > 1
+                 && grfPerLine == 1 && nFolds <= 8;
+-        state.tileXorLineBuf = state.ra.try_alloc_range(grfPerLine * nFolds + (lineIdx ? 0 : 1),
+-                                                        getHint(HintType::LongTerm, strategy));
++        // Split the allocation so the usual register lifetime and releases still apply.
++        // Fragmented register files retain the original two separate allocations.
++        if (B == 16 && arcWordMajorEligible(hw, problem)) {
++            auto pair = state.ra.try_alloc_range(16, getHint(HintType::LongTerm, strategy));
++            if (pair.isValid()) {
++                state.tileXorFoldAcc = GRFRange(pair.getBase(), 8);
++                state.tileXorLineBuf = GRFRange(pair.getBase() + 8, 8);
++            }
++        }
++        if (!state.tileXorLineBuf.isValid())
++            state.tileXorLineBuf = state.ra.try_alloc_range(grfPerLine * nFolds + (lineIdx ? 0 : 1),
++                                                            getHint(HintType::LongTerm, strategy));
+         // The wrap cases never store a line from the loop (blocks are accumulated; 5.4 / 5.5 store the
+         // accumulators once at the end, when the final flush computes the addresses, 5.6 hashes them),
+         // so they keep no per-sub-tile headers: 8 GRFs the 32x64 kernel does not have.
+@@ -551,7 +578,8 @@ void Generator<hw>::gemmCase5TileXorAlloc(const GEMMProblem &problem, const GEMM
+                 // no longer needs: the accumulators cost nothing during the loop.
+                 state.tileXorAccSlmOff = state.ra.alloc_sub<uint32_t>(getHint(HintType::LongTerm, strategy));
+             } else {
+-                state.tileXorFoldAcc = state.ra.try_alloc_range(grfPerLine * nFolds, getHint(HintType::LongTerm, strategy));
++                if (!state.tileXorFoldAcc.isValid())
++                    state.tileXorFoldAcc = state.ra.try_alloc_range(grfPerLine * nFolds, getHint(HintType::LongTerm, strategy));
+                 if (!state.tileXorFoldAcc.isValid())
+                     throw std::runtime_error("Case5 wrap/fold16: insufficient registers for the fold accumulators");
+             }
+@@ -601,15 +629,18 @@ void Generator<hw>::gemmCase5TileXorIterationInit(const GEMMProblem &problem, co
+     const int nFolds = split ? (subGridM * subGridN) : 1;
+
+     mov(1, state.tileXorMs, uint16_t(0));
++    const bool direct = arcWordMajor(hw, problem, state);
++    if (std::getenv("CASE5_DEBUG_RA") && hw == HW::Xe2)
++        std::fprintf(stderr, "[ra] Xe2 word-major fold: %s\n", direct ? "active" : "legacy");
+     // CASE5_XOR_LINE_IDX (64-byte GRFs): a0.8..15 = line byte offsets 0, 64, .., 448 for the indirect
+     // slot write in case5TileXorGather (a0 is otherwise unused inside the k loop).
+-    if (GRF::bytes(hw) == 64 && case5EnvOn("CASE5_XOR_LINE_IDX", true) && problem.case5XorLayout == 2
++    if (!direct && GRF::bytes(hw) == 64 && case5EnvOn("CASE5_XOR_LINE_IDX", true) && problem.case5XorLayout == 2
+             && state.tileXorLineBuf.isValid() && state.tileXorLineBlock > 1) {
+         mov(8, a0[8](1), Immediate::uv(0, 1, 2, 3, 4, 5, 6, 7));
+         shl(8, a0[8](1), a0[8](8, 8, 1), uint16_t(6));
+     }
+     // Case 5.5a: message accumulators start at zero (rotl(0) ^ block0 = block0).
+-    if (state.tileXorFoldAcc.isValid()) {
++    if (!direct && state.tileXorFoldAcc.isValid()) {
+         const int dw = elementsPerGRF(hw, DataType::ud);
+         for (int g = 0; g < state.tileXorFoldAcc.getLen(); g++)
+             mov(dw, state.tileXorFoldAcc[g].ud(), uint16_t(0));
+@@ -1919,6 +1950,23 @@ void Generator<hw>::case5TileXorGather(const GEMMProblem &problem, const GEMMStr
+             mov(1, data.ud(fi), f.ud(0));
+         }
+     }
++    if (arcWordMajor(hw, problem, state)) {
++        // At milestone m store all eight tile XORs at once. An optional
++        // speculative gather at counter zero writes slot 31, overwritten
++        // by the final flush. The 32 real writes cover all 256 dwords.
++        auto t = state.ra.alloc_sub<uint32_t>();
++        if (msIncremented) {
++            add(1, t, state.tileXorMs, uint16_t(31));
++            and_(1, t, t, uint16_t(31));
++        } else {
++            and_(1, t, state.tileXorMs, uint16_t(31));
++        }
++        shl(1, t, t, uint16_t(5));
++        add(1, a0[0], t.uw(0), uint16_t(state.tileXorFoldAcc.getBase() * 64));
++        mov(8, indirect[a0[0]].ud(0)(1), data.ud(0)(1));
++        state.ra.safeRelease(t);
++        return;
++    }
+     if (problem.case5XorLayout == 2 && state.tileXorLineBuf.isValid()) {
+         // Rotate each sub-tile line down by one dword and append this milestone's scalar. The
+         // SIMD8 moves read one dword past their GRF (the next line, or the pad GRF for the last).
+@@ -1962,6 +2010,7 @@ void Generator<hw>::case5TileXorSend(const GEMMProblem &problem, const GEMMStrat
+     const int subGridM = (problem.case5XorSubGridM > 0) ? problem.case5XorSubGridM : 1;
+     const int subGridN = (problem.case5XorSubGridN > 0) ? problem.case5XorSubGridN : 1;
+     const int nFolds = subGridM * subGridN;
++    if (arcWordMajor(hw, problem, state)) return;
+     const char *sendEnv = std::getenv("CASE5_XOR_SEND");
+     if (sendEnv && sendEnv[0] == 48) return;   // debug: measure fold cost without the store
+     if (problem.case5XorLayout == 2 && state.tileXorLineBuf.isValid()) {
+diff --git a/walk_orders.cxx b/walk_orders.cxx
+index 2fc9386..f9daa92 100644
+--- a/walk_orders.cxx
++++ b/walk_orders.cxx
+@@ -334,6 +334,27 @@ void Generator<hw>::gemmBoustrophedonOrder(const Subregister &groupIDMN, const S
+     // NB: Sequence assumes group counts fit in 16 bits.
+     status << "Boustrophedon ordering" << status_stream::endl;
+
++    // A zero slice is reserved for Xe2 power-of-two heights. The host
++    // supplies log2(groupCountM) as thresh. Each strip has eight columns.
++    Label lGeneral, lAssigned;
++    if (hw == HW::Xe2) {
++        cmp(1 | ne | f0[0], s0, int32_t(0));
++        jmpi(1 | f0[0], lGeneral);
++        shr(1, temp0, groupIDMN, thresh.ud());
++        and_(1, temp1, groupIDMN, uint16_t(7));
++        and_(1, i, temp0, uint32_t(0xfffffff8u));
++        or_(1, i, i, temp1);
++        add(1, temp2, groupCountM, int16_t(-1));
++        shr(1, j, groupIDMN, uint16_t(3));
++        and_(1, j, j, temp2);
++        and_(1 | nz | f0[0], null.ud(), i, uint16_t(8));
++        xor_(1 | f0[0], j, j, temp2);
++        mov(1, groupIDM, j);
++        mov(1, groupIDN, i);
++        jmpi(1, lAssigned);
++        mark(lGeneral);
++    }
++
+     mul(1, ithresh, abs(thresh.w()), abs(s0.w()));
+     cmp(1 | ge | f1[0], thresh, 0);
+     ecsel(1, lt, f0[0], v, groupCountM, groupCountN, s0);
+@@ -461,6 +482,7 @@ void Generator<hw>::gemmBoustrophedonOrder(const Subregister &groupIDMN, const S
+     eadd3(1 | f1[1], j, v, -j, -1);
+     ecsel(1, ge, f0[0], groupIDM, i, j, s0);
+     ecsel(1, lt, f0[0], groupIDN, i, j, s0);
++    if (hw == HW::Xe2) mark(lAssigned);
+
+     state.ra.safeRelease(storage);
+     if (!strategy.persistentLoop()) {
