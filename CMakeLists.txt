@@ -206,7 +206,7 @@ target_link_libraries(arc-pearl-miner PRIVATE OpenCL::OpenCL)
 if(BUILD_TESTING)
     find_program(LEAN_EXECUTABLE NAMES lean)
     if(LEAN_EXECUTABLE)
-        foreach(proof PackedNoise Xe2Fold Strip8 TwoDpas)
+        foreach(proof PackedNoise Xe2Fold Strip8 TwoDpas DualIssueXe2)
             add_test(NAME lean_${proof} COMMAND "${LEAN_EXECUTABLE}" -DwarningAsError=true
                 "${CMAKE_SOURCE_DIR}/formal/${proof}.lean")
             set_tests_properties(lean_${proof} PROPERTIES FAIL_REGULAR_EXPRESSION "sorryAx;_native\\.")
