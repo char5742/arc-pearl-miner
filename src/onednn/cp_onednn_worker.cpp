@@ -1,4 +1,5 @@
 #include "cp_onednn_worker.h"
+#include "arc_panels.hpp"
 
 #include "case33_gemm_onednn.hpp"
 #include "case5_xor_tile.hpp"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -50,6 +52,8 @@ static int g_row_period_batch = CP_ONEDNN_PERIOD_BATCH_DEFAULT;
 static int g_col_period_batch = CP_ONEDNN_PERIOD_BATCH_DEFAULT;
 static int g_row_batch_auto = 0;
 static int g_col_batch_auto = 0;
+static bool g_auto_b570 = false;
+static arc::PanelPlanner g_panel_planner;
 static int g_fused_jackpot = 0;
 static bool g_a_row_major = true;
 static bool g_b_row_major = false;
@@ -348,6 +352,11 @@ extern "C" void cp_onednn_worker_init(int *devices, int ndev) {
     cp_api_add_device(g_gemm.device_name(), nullptr);
     configure_hash_tile_from_kernel();
     const auto &di = g_gemm.driver_info();
+    g_panel_planner = {};
+    const char *pipe = std::getenv("CASE5_PIPELINE");
+    g_auto_b570 = (!pipe || *pipe != '0') && g_row_batch_auto && g_col_batch_auto && g_gemm.fused_jackpot() &&
+                  di.jackpotCoop && !di.jackpotCoopAudit && di.xorSubM == 16 && di.xorSubN == 16 &&
+                  K_DIM == 4096 && std::strstr(g_gemm.device_name(), "B570");
     if (di.strategy.systolic) {
         // 4096x4096-tile panels (65536^2 GEMM, 4 per 131072^2 attempt): +0.8% on the A770, +0.4% on the
         // B580 (2026-11-19, mock scan 103.29 -> 103.69 TMAC/s) over 2048. The separate jackpot needs a 1 GiB
@@ -405,6 +414,14 @@ extern "C" void cp_onednn_worker_begin_job(const uint8_t job_key[32], int m, int
     g_zero_b.ready = 0;
     g_zero_b.salted = (cert_version >= 3) ? 1 : 0;
     const double job_t0 = cp_now_sec();
+    if (g_auto_b570) {
+        const auto shape = g_panel_planner.next(job_t0);
+        if (shape.rows != g_row_period_batch || shape.cols != g_col_period_batch) {
+            cp_onednn_worker_set_row_period_batch(shape.rows);
+            cp_onednn_worker_set_col_period_batch(shape.cols);
+            std::printf("[onednn] B570 auto panel: %dx%d hash tiles\n", shape.rows, shape.cols);
+        }
+    }
     if (zero_b_prepare_job(job_key, m, n) == 0) {
         const double job_ms = (cp_now_sec() - job_t0) * 1e3;   /* host wall time; B's noise may still run */
         if (g_gemm.const64()) {
@@ -625,6 +642,9 @@ extern "C" int cp_onednn_worker_mine_attempt(
         return 1;
     }
 
+    if (g_auto_b570 && tiles_scanned == static_cast<uint64_t>(total_tiles)) {
+        g_panel_planner.completed(scan_sec * 1000, row_parts, col_parts, {g_row_period_batch, g_col_period_batch});
+    }
     cp_log_attempt_timing("onednn", prep_sec_log, scan_sec, tiles_scanned, post_sec);
     return 0;
 }

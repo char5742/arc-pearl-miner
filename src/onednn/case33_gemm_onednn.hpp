@@ -106,6 +106,7 @@ private:
                                      int tr_base, int tc_base, int row_batch, int col_batch);
     bool ensure_coop_audit_buf_(int panel_tile_count);
     bool coop_audit_panel_(int panel_tile_count, int tr_base, int tc_base);
+    bool audit_const64_fold_(const uint32_t *msg, int tiles, int tr, int tc) const;
     bool scan_tile_xor_panel_host_(const uint32_t a_key8[8], const uint32_t bound[8],
                                    int panel_tile_rows, int panel_tile_cols, int panel_tile_count,
                                    int tr_base, int tc_base, int *out_found, int *out_t_rows,
@@ -188,6 +189,7 @@ private:
     size_t b_buf_bytes_ = 0;
     int panel_tile_xor_cap_ = 0;
     int coop_audit_tiles_ = 0;   // CASE5_COOP_AUDIT: tiles the found buffer's digest/message regions hold
+    uint8_t audit_b_seed_[32] = {};
     std::vector<uint32_t> coop_audit_prev_msg_;   // previous panel's messages (stale-slot diagnosis)
     int panel_tile_cols_hint_ = 0;
     bool jackpot_ready_ = false;

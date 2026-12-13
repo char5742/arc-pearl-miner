@@ -204,15 +204,21 @@ void CpShareQueueImpl::process_snapshot(ShareSnapshot *snap) {
         return;
     }
 
-    if (!cp_job_key_matches(snap->job_key)) {
-        printf("[pearl] stale share nonce=%llu dropped (job changed)\n",
-               (unsigned long long)snap->nonce);
+    // A notify cancels the current epoch before the worker changes its key.
+    // It can arrive during proof construction, verification or compression.
+    auto drop_if_stale = [&](const char *stage, char *plain = nullptr, char *gzip = nullptr) {
+        if (!cp_job_should_cancel() && cp_job_key_matches(snap->job_key)) return false;
+        printf("[pearl] stale share nonce=%llu dropped before %s\n",
+               (unsigned long long)snap->nonce, stage);
         fflush(stdout);
         set_outcome(CP_SHARE_OUTCOME_DROPPED);
+        free(gzip);
+        free(plain);
         return_snapshot_matrices(snap);
         share_snapshot_delete(snap);
-        return;
-    }
+        return true;
+    };
+    if (drop_if_stale("proof")) return;
 
     char *b64 = (char *)malloc(PLAIN_PROOF_B64_MAX);
     if (!b64) {
@@ -260,16 +266,7 @@ void CpShareQueueImpl::process_snapshot(ShareSnapshot *snap) {
         }
     }
 
-    if (!cp_job_key_matches(snap->job_key)) {
-        printf("[pearl] stale share nonce=%llu dropped before verify/submit\n",
-               (unsigned long long)snap->nonce);
-        fflush(stdout);
-        set_outcome(CP_SHARE_OUTCOME_DROPPED);
-        free(b64);
-        return_snapshot_matrices(snap);
-        share_snapshot_delete(snap);
-        return;
-    }
+    if (drop_if_stale("verify", b64)) return;
 
     double proof_verify_sec = 0.0;
     if (g_plain_verify && snap->target_hex[0]) {
@@ -354,6 +351,7 @@ void CpShareQueueImpl::process_snapshot(ShareSnapshot *snap) {
         return;
     }
 
+    if (drop_if_stale("send", b64, gz_b64)) return;
     const int submit_id = (*job_ctx.msg_id)++;
     /* Track before sending: a reply processed before a late track() would leave the id
      * waiting and trip the reader's submit-reply watchdog on a healthy connection. */

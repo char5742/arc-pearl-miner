@@ -33,15 +33,18 @@ cd src/onednn
 ## Architecture Summary
 
 - **Kernel Selection (`case5_kernel_select.cpp`)**: Selects tuned family strategies for Xe2 (`32x64` packed `A`/`B`, `@64` prefetch, 2×4 grid of 16×16 hash tiles), XeHPG (`16x64` packed `A`/`B`), and Gen12LP/Xe-LPG, falling back to `kernel.db` entries that match provable contiguous hash tile layouts (`cp_contiguous_tile_layout_for_shape`).
-- **Walk Order (`case5_gemm_launch.cpp`, `case5_walk.hpp`)**: Uses an N-direction Boustrophedon walk (`bslice = -8`) on Xe2 systolic grids (`groups_n >= 16 && groups_n % 8 == 0`) to keep packed `B` column groups resident in L2 cache while streaming `A`, verified bijective on the host via `boustrophedon_pair_ok`.
-- **Fused In-Register BLAKE3 & Early MSB Rejection (`patches/xe2_arc_optimizations.patch`)**: Folds milestones in registers during the K loop, transposes 8 sub-tiles in registers (`emitTranspose8x16Xe2`), hashes all 8 lanes in parallel with paired keyed BLAKE3, and branches out immediately when no lane satisfies `digest[7] <= bound[7]`.
+- The B570 walk uses fixed eight-column strips for power-of-two group heights and widths divisible by eight starting at 16 groups. In this internal ABI, `bslice=0` tells the patched generator that `bthresh` holds log₂ of the height. Other grids and manual settings retain the general walk.
+- For the paired Xe2 hash, one SIMD8 write records each milestone in 16 contiguous GRFs. Two 16-word blocks are combined directly in BLAKE3 order. The previous transpose path remains available when register allocation or the kernel layout requires it.
 - **Constant-64 Packed Prep (`src/opencl/kernels/cp_ocl_prep.cl`)**: Uses constant-64 `u8 x u8` operands with a single randomized dummy row per attempt (`ocl_noisy_matrix_a_packed32_const` on Xe2) and direct `d_a_subroots_` Merkle reduction (`merkle_finish_root_`).
-- **Low-CPU Panel Pipelining (`case33_gemm_onednn.cpp`)**: Keeps two `65536x65536` panels (`4096x4096` hash tiles) in flight on the in-order queue and waits via an adaptive high-resolution waitable timer on Windows.
+- The in-order fused pipeline has at most two panels in flight. With both batch options automatic, the B570 starts at 4096×4096 tiles and adjusts at job boundaries after observing three intervals. Recent excess scan time favors larger panels. Giving either batch dimension explicitly disables this adjustment.
 
 ## Tuning & Diagnostic Environment Variables
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
+| `ARC_WORD_MAJOR` | `1` (eligible Xe2) | Set to `0` to use the original gather and transpose. |
+| `ARC_STRIP8` | `1` (144-EU Xe2) | Set to `0` for the general walk. A manual slice, threshold or scale overrides this feature. |
+| `ARC_CPU_FOLD_AUDIT` | `0` | With `--mock`, constant-64 operands and `CASE5_COOP_AUDIT=1`, regenerate noisy matrices and recompute every 16×16 tile on CPU. Use a small panel. |
 | `ARC_EARLY_JUDGE` | `1` (Xe2) | `0` disables early MSB rejection and deferred coordinate derivation in the Xe2 fused jackpot epilogue. |
 | `ARC_BUSY_WAIT` | `0` | `1` restores Intel OpenCL's spinning `clWaitForEvents` instead of the adaptive high-resolution low-CPU wait. |
 | `CASE5_BSLICE` / `CASE5_BTHRESH` | `-8` (Xe2) / derived | Override Boustrophedon slice width and threshold (validated bijective on the host before launch). |
@@ -66,6 +69,8 @@ src/onednn/
   case5_generator.cpp              gemmstone generator TU
   case5_catalog.cpp                Embedded kernel.db
   patches/xe2_arc_optimizations.patch  Xe2 early judge & late milestone gather patch
+  patches/xe2_word_major.patch      SIMD8 fold and fixed-width walk on CMake build copies
+  arc_panels.hpp                    B570 job-interval estimator and panel choice
   prepare_onednn_deps.{bat,sh}     oneDNN/gemmstone/nGEN dependency fetch & patch scripts
   third_party/                     Generated vendored nGEN & gemmstone (gitignored)
 ```

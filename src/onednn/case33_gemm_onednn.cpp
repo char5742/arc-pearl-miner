@@ -69,7 +69,7 @@ void sleep_high_res_us(int64_t usec) {
 // busy-wait loop. Tracks an adaptive EMA of panel wait duration so the CPU sleeps in a single
 // high-resolution timer call for ~95% of the panel, then polls tightly near completion to keep
 // inter-attempt GPU idle bubbles near zero.
-cl_int wait_event_low_cpu(cl_event ev, bool last_panel = false) {
+cl_int wait_event_low_cpu(cl_event ev, bool last_panel, double panel_cap_us) {
     if (busy_wait_enabled()) {
         return clWaitForEvents(1, &ev);
     }
@@ -92,9 +92,12 @@ cl_int wait_event_low_cpu(cl_event ev, bool last_panel = false) {
             }
             return clWaitForEvents(1, &ev);
         }
-        if (!slept_bulk && ema_wait_us > 15000.0) {
+        // A long preemption, or a previous job with a larger grid, can
+        // otherwise make the sleep outlast both panels in the queue.
+        const double estimate = panel_cap_us > 0 ? std::min(ema_wait_us, panel_cap_us) : ema_wait_us;
+        if (!slept_bulk && estimate > 15000.0) {
             slept_bulk = true;
-            const int64_t bulk_us = static_cast<int64_t>(ema_wait_us * 0.90) - 4000;
+            const int64_t bulk_us = static_cast<int64_t>(estimate * 0.90) - 4000;
             if (bulk_us > 2000) {
                 sleep_high_res_us(bulk_us);
                 continue;
@@ -136,6 +139,7 @@ constexpr size_t kJackpotFoundBufBytes = 128;
 // thread's messages (+4096 + tiles*32, 64 B each); the host recomputes every digest.
 constexpr size_t kJackpotCoopAuditOff = 4096;
 static_assert(kJackpotFoundCoordsOff + sizeof(uint64_t) <= kJackpotCoopArgsOff, "found buffer layout");
+static_assert(kJackpotFoundCoordsOff == kJackpotFoundFlagOffFused + 8, "flag, pad, 64-bit coordinates");
 
 // Fused gemmstone kernel packs bound[+0] found[+32] coords[+40] in one buffer.
 // Non-fused cp_onednn_jackpot_scan uses found_flag at buffer base (offset 0).
@@ -845,6 +849,7 @@ bool Case33GemmOnednn::prepare_job_gpu_const64(int M, int N, int K, const uint8_
         return false;
     }
     pearl_b_noise_seed_from_root(job_key, bt_root, N_, salted, b_noise_seed);
+    if (info_.jackpotCoopAudit) std::memcpy(audit_b_seed_, b_noise_seed, sizeof(audit_b_seed_));
     prep_.set_b_pack(info_.bPackCols, info_.bPackCp);
     if (!prep_.prepare_job_b_gpu(b_buf_, b_noise_seed, N_, K_, ldb_, b_row_major_)) {
         return false;
@@ -1364,6 +1369,55 @@ bool Case33GemmOnednn::ensure_host_scan_key_() {
     return true;
 }
 
+// The digest audit alone cannot detect a bad GEMM or fold shared by both GPU
+// message copies. Reconstruct both operands from the seeds in plain row order
+// and replay the cumulative dot products, including all prior milestones.
+bool Case33GemmOnednn::audit_const64_fold_(const uint32_t *msg, int tiles, int tr, int tc) const {
+    const int cols = panel_tile_cols_hint_;
+    if (!g_mock || !const64_ || cols <= 0 || tiles % cols || K_ != K_DIM ||
+        info_.xorSubM != 16 || info_.xorSubN != 16 || milestone_k_ != R_RANK) {
+        std::fprintf(stderr, "[fold audit] requires --mock, const64, 16x16 tiles and K=%d\n", K_DIM);
+        return false;
+    }
+    const int rows = tiles / cols;
+    std::vector<int8_t> a(size_t(rows) * 16 * K_DIM), b(size_t(cols) * 16 * K_DIM);
+    std::vector<uint32_t> pairs(2 * K_DIM);
+    std::vector<int8_t> signal(K_DIM, 64), tmp(K_DIM), el(R_RANK);
+    const auto *a_seed = reinterpret_cast<const uint8_t *>(scan_jackpot_key_);
+    pearl_build_perm_pairs_a(a_seed, K_DIM, R_RANK, pairs.data());
+    for (int r = 0; r < rows * 16; ++r)
+        pearl_fuse_noise_row_a_buf(tr * 16 + r, K_DIM, R_RANK, a_seed, pairs.data(), signal.data(),
+                                   a.data() + size_t(r) * K_DIM, el.data(), tmp.data());
+    pearl_build_perm_pairs_b(audit_b_seed_, K_DIM, R_RANK, pairs.data());
+    for (int c = 0; c < cols * 16; ++c)
+        pearl_fuse_noise_row_b_buf(tc * 16 + c, K_DIM, R_RANK, audit_b_seed_, pairs.data(), signal.data(),
+                                   b.data() + size_t(c) * K_DIM, el.data(), tmp.data());
+
+    int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+:bad) schedule(dynamic, 16)
+#endif
+    for (int t = 0; t < tiles; ++t) {
+        uint32_t milestones[K_DIM / R_RANK] = {};
+        for (int i = 0; i < 16; ++i) {
+            const int8_t *ar = a.data() + (size_t(t / cols) * 16 + i) * K_DIM;
+            for (int j = 0; j < 16; ++j) {
+                const int8_t *br = b.data() + (size_t(t % cols) * 16 + j) * K_DIM;
+                uint32_t dot = 0;
+                for (int k = 0; k < K_DIM; k += R_RANK) {
+                    for (int l = k; l < k + R_RANK; ++l) dot += ar[l] * br[l];
+                    milestones[k / R_RANK] ^= dot;
+                }
+            }
+        }
+        uint32_t ref[16];
+        cp_jackpot::fold_milestones(milestones, K_DIM / R_RANK, ref);
+        if (std::memcmp(ref, msg + size_t(t) * 16, sizeof(ref))) ++bad;
+    }
+    std::fprintf(stderr, "[fold audit] tr=%d tc=%d tiles=%d mismatch=%d\n", tr, tc, tiles, bad);
+    return bad == 0;
+}
+
 bool Case33GemmOnednn::coop_audit_panel_(int panel_tile_count, int tr_base, int tc_base) {
     if (!ensure_host_scan_key_()) {
         return false;
@@ -1488,6 +1542,9 @@ bool Case33GemmOnednn::coop_audit_panel_(int panel_tile_count, int tr_base, int 
         std::fprintf(stderr, "[coop audit]   digest %s BLAKE3(hasher copy)\n",
                      std::memcmp(hh, &dig[t * 8], 32) == 0 ? "==" : "!=");
     }
+    const char *full = std::getenv("ARC_CPU_FOLD_AUDIT");
+    if (full && full[0] == '1' && !audit_const64_fold_(msg.data(), panel_tile_count, tr_base, tc_base))
+        return false;
     coop_audit_prev_msg_.swap(msg);
     return ok;
 }
@@ -1875,9 +1932,14 @@ int Case33GemmOnednn::scan_fused_pipelined_(int *out_found, int *out_t_rows, int
     uint64_t tiles_scanned = 0;
     int found = 0, found_rows = -1, found_cols = -1;
     bool ok = true;
+    const bool b570 = device_name_.find("B570") != std::string::npos;
+    // Cap the estimate at the work time implied by 90 TMAC/s on this B570.
+    const auto cap_us = [this, b570](const Panel &p) {
+        return b570 ? double(p.m) * p.n * K_ / 90e6 : 0.0;
+    };
     // Settles panel j (slot s): its read is complete. Returns false on a wait error.
     auto settle = [&](size_t j, int s, bool is_last) {
-        if (wait_event_low_cpu(rd_ev[s], is_last) != CL_SUCCESS) {
+        if (wait_event_low_cpu(rd_ev[s], is_last, cap_us(panels[j])) != CL_SUCCESS) {
             return false;
         }
         if (trace && gemm_ev[s]) {
@@ -1908,6 +1970,7 @@ int Case33GemmOnednn::scan_fused_pipelined_(int *out_found, int *out_t_rows, int
     };
 
     fpipe_args_staged_ = args_in_buf;
+    size_t last_queued = 0;
     for (size_t i = 0; i < panels.size() && !found && ok; ++i) {
         if (should_cancel && should_cancel()) {
             ok = false;
@@ -1917,8 +1980,7 @@ int Case33GemmOnednn::scan_fused_pipelined_(int *out_found, int *out_t_rows, int
         const Panel &p = panels[i];
         host_in[s] = cp_now_sec();
         // Device-side resets and this panel's tile arguments, queued behind the previous panel.
-        ok = ocl_.copy_buffer(fpipe_zero_buf_, 0, found_buf_, jackpot_found_flag_off(/*fused=*/true), 4) &&
-             ocl_.copy_buffer(fpipe_zero_buf_, 0, found_buf_, kJackpotFoundCoordsOff, 8) &&
+        ok = ocl_.copy_buffer(fpipe_zero_buf_, 0, found_buf_, jackpot_found_flag_off(/*fused=*/true), 16) &&
              (!args_in_buf || ocl_.copy_buffer(fpipe_args_buf_, i * 16, found_buf_, kJackpotCoopArgsOff + 32, 16)) &&
              enqueue_gemm_panel_(ocl_.queue, nullptr, p.m, p.n, p.off_a, p.off_b, p.tile_count, p.tile_cols,
                                  p.tr_base, p.tc_base, 0, nullptr, trace ? &gemm_ev[s] : nullptr) &&
@@ -1928,6 +1990,7 @@ int Case33GemmOnednn::scan_fused_pipelined_(int *out_found, int *out_t_rows, int
         if (!ok) {
             break;
         }
+        last_queued = i;
         clFlush(ocl_.queue);
         if (i >= 1) {
             ok = settle(i - 1, s ^ 1, false);
@@ -1938,7 +2001,13 @@ int Case33GemmOnednn::scan_fused_pipelined_(int *out_found, int *out_t_rows, int
     }
     fpipe_args_staged_ = false;
     if (!ok || found) {
-        clFinish(ocl_.queue);   // drain any queued panel after a hit, error, or cancel
+        // The in-order queue can still have one complete panel ahead of
+        // the host. Drain without counting discarded work as a scan.
+        if (cl_event pending = rd_ev[last_queued & 1]) {
+            if (wait_event_low_cpu(pending, true, cap_us(panels[last_queued])) != CL_SUCCESS)
+                ok = false;
+        }
+        if (clFinish(ocl_.queue) != CL_SUCCESS) ok = false;
     }
     for (int s = 0; s < 2; ++s) {
         release(rd_ev[s]);

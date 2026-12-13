@@ -570,52 +570,53 @@ ocl_noisy_matrix_a_packed(__global uint *out, __global const uint *el_rows, __gl
     }
 }
 
-/* Fast Xe2 constant-signal packed A kernel: P = 32, tile_r = 16, tile_c = 32 (gemmstone A4#16,32),
- * sig_from_buf = 0 (all signal bytes equal sig_const & 0xff), K % 1024 == 0.
- *
- * Inside a 32-k block t (32 rows x 32 k = 256 dwords = 1024 bytes), dword (g_loc in 0..7, r_blk in 0..1,
- * r_loc in 0..15) sits at offset (r_blk << 7) | (g_loc << 4) | r_loc, which is a bijection onto w in 0..255.
- * Mapping item w directly to that offset makes every SIMD16 store a contiguous 64-byte cache line, keeps
- * row r = (r_blk << 4) | r_loc loop-invariant, reads the 32 KB pairs table directly from L1 as uniform
- * uint4 loads across each SIMD16 sub-group (zero p0/p1 SLM traffic, 1 barrier for all K), avoids all
- * runtime integer divisions, and drops the unused sig[] SLM buffer. */
+/* Four independent rows per uint. Toggle the sign bit of each noise byte
+ * [-16,47] to bias it into [112,175]. With signal 64, each byte of
+ * (64+x)-y is in [1,127], with no inter-byte carry or borrow. */
+inline uint4 arc_transpose_bytes(uint4 x) {
+    return as_uint4(as_uchar16(x).s048c159d26ae37bf);
+}
+
+inline void arc_stage_four(__local uint *dst, uint pitch, __global const uint *src, uint step) {
+    uint4 u = arc_transpose_bytes((uint4)(src[0], src[step], src[2*step], src[3*step])) ^ 0x80808080u;
+    dst[0] = u.x;
+    dst[pitch] = u.y;
+    dst[2*pitch] = u.z;
+    dst[3*pitch] = u.w;
+}
+
+/* Each pair selects one positive and one negative uint for all four rows.
+ * Transpose the four k positions back into one four-byte word per row. */
+inline uint4 arc_expand_four(__local const uint *e, uint pitch, __global const uint4 *pairs, uint signal) {
+    uint4 a = pairs[0] * pitch;
+    uint4 b = pairs[1] * pitch;
+    uint4 d = (uint4)(e[a.x] - e[a.y], e[a.z] - e[a.w], e[b.x] - e[b.y], e[b.z] - e[b.w]);
+    return arc_transpose_bytes(d + signal);
+}
+
+/* Xe2 A4#16,32. One work group writes 32 rows per panel. Item w writes
+ * four rows of one k quartet inside a 32x128 stripe (256 uint4 stores). */
 __kernel __attribute__((reqd_work_group_size(256, 1, 1))) void
 ocl_noisy_matrix_a_packed32_const(__global uint *out, __global const uint *el_rows,
                                   __global const uint *pairs, int rows, int K,
                                   int panel_stride_dw, uint sig_const) {
-    __local uint el32[32 * 33]; /* 33-dword row stride: zero bank conflicts across 16 rows */
+    __local uint table[128 * 8];
     const int w = (int)get_local_id(0);
     const int panel = (int)get_group_id(0);
-    const int row0 = panel << 5;
-    if (row0 >= rows) {
-        return; /* uniform across the work group */
-    }
-    for (int j = w; j < 1024; j += 256) {
-        el32[(j >> 5) * 33 + (j & 31)] = el_rows[(size_t)row0 * 32 + (size_t)j];
-    }
+    if (panel * 32 >= rows) return;
+
+    const int block = w & 31;
+    const int group = w >> 5;
+    arc_stage_four(table + block * 32 + group, 8,
+                   el_rows + (size_t)panel * 1024 + group * 128 + block, 32);
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const int r_loc = w & 15;
-    const int g_loc = (w >> 4) & 7;
-    const int r = ((w >> 7) << 4) | r_loc;
-    const __local uchar *e = (const __local uchar *)el32 + r * 132;
-    const uint sig_b = sig_const & 0xffu;
-    __global uint *dst = out + (size_t)panel * (size_t)panel_stride_dw + (size_t)w;
-    const __global uint4 *pairs4 = (const __global uint4 *)pairs;
-    const int ntiles = K >> 5;
-
-    for (int t = 0; t < ntiles; ++t) {
-        /* All 16 lanes of a SIMD16 sub-group share (t, g_loc) -> uniform L1-cached loads. */
-        const size_t pbase = ((size_t)t << 4) + ((size_t)g_loc << 1);
-        const uint4 pa = pairs4[pbase];
-        const uint4 pb = pairs4[pbase + 1];
-        const uint o =
-            ((sig_b + (uint)e[pa.x] - (uint)e[pa.y]) & 0xffu)         |
-            (((sig_b + (uint)e[pa.z] - (uint)e[pa.w]) & 0xffu) << 8)  |
-            (((sig_b + (uint)e[pb.x] - (uint)e[pb.y]) & 0xffu) << 16) |
-            (((sig_b + (uint)e[pb.z] - (uint)e[pb.w]) & 0xffu) << 24);
-        dst[(size_t)t << 8] = o;
-    }
+    const int quartet = (w & 3) + ((w >> 5) & 1) * 4;
+    const int k4 = ((w >> 2) & 7) + (w >> 6) * 8;
+    __global uint4 *dst = (__global uint4 *)(out + (size_t)panel * panel_stride_dw) + w;
+    __global const uint4 *p = (__global const uint4 *)pairs + 2 * k4;
+    for (int t = 0; t < K / 128; ++t)
+        dst[t * 256] = arc_expand_four(table + quartet, 8, p + t * 64, sig_const);
 }
 
 #ifndef NPA_UNROLL
@@ -714,6 +715,28 @@ __kernel void ocl_noisy_matrix_b_packed(__global uint *out, __global const uint 
     const int col0 = panel * Q;
     if (col0 >= cols) {
         return; /* uniform across the work group */
+    }
+    if (Q == 64 && cp == 32 && sig_const == 0x40404040u && R_RANK == 128 && K % 64 == 0) {
+        // B groups four columns 16 apart. Each SIMD16 store spans two adjacent columns.
+        for (int j = w; j < 512; j += 256) {
+            const int block = j & 31;
+            const int lane = j >> 5;
+            arc_stage_four(el32 + block * 64 + lane, 16,
+                           el_rows + (size_t)col0 * 32 + lane * 32 + block, 512);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int lane = (w >> 3) & 15;
+        const int k4 = (w >> 7) * 8 + (w & 7);
+        __global const uint4 *p = (__global const uint4 *)pairs + 2 * k4;
+        __global uint *dst = out + (size_t)panel * panel_stride_dw + (w & 127) + ((w & 128) << 2);
+        for (int t = 0; t < K / 64; ++t) {
+            uint4 v = arc_expand_four(el32 + lane, 16, p + t * 32, sig_const);
+            dst[t * 1024] = v.x;
+            dst[t * 1024 + 128] = v.y;
+            dst[t * 1024 + 256] = v.z;
+            dst[t * 1024 + 384] = v.w;
+        }
+        return;
     }
     for (int j = w; j < Q * 32; j += 256) {
         el32[(j >> 5) * 33 + (j & 31)] = el_rows[(size_t)col0 * 32 + (size_t)j];

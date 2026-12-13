@@ -14,6 +14,7 @@
 - License: Apache-2.0
 - Scope: Fetched at build time into gitignored `third_party/onednn-src/` and mirrored into `src/onednn/third_party/{gemmstone,ngen}/`.
 - Modifications (Apache-2.0 §4(b) notice): `src/onednn/patches/xe2_arc_optimizations.patch` modifies `generator/pieces/case5_blake3.cxx` (Xe2 early MSB jackpot rejection and deferred coordinate derivation) and `generator/pieces/case5_tile_xor.cxx` (default-on `CASE5_XOR_GATHER_LATE` on Xe2).
+- `src/onednn/patches/xe2_word_major.patch` changes the build copies of `case5_tile_xor.cxx`, `case5_blake3.cxx` and `walk_orders.cxx` to write and fold eight Xe2 lanes in word order and to traverse aligned grids in eight-column strips.
 
 ## 3. Intel Graphics Control Library — IGCL (Intel Software License Agreement 10.07.21)
 - Upstream: <https://github.com/intel/drivers.gpu.control-library> (pinned commit `1db55c364b15649427a71a05d950ab9c1eaf9a07`, `include/igcl_api.h`)

@@ -195,6 +195,13 @@ WalkOrderArgs compute_walk_order_args(const GEMMStrategy &strategy, const Common
     out.has_group_count_n = true;
     out.group_count_n = groups_n;
 
+    const int shift = case5_walk::strip8_shift(groups_m, groups_n);
+    const char *strip = std::getenv("ARC_STRIP8");
+    // Default to the tested 144-EU B570. Leave manual walk parameters intact.
+    const bool strip8 = hw == HW::Xe2 && strategy.systolic && shift >= 0 &&
+            (strip ? strip[0] == '1' : eu_count == 144) &&
+            !std::getenv("CASE5_BSLICE") && !std::getenv("CASE5_BTHRESH") &&
+            !std::getenv("CASE5_BSLICE_SCALE");
     if (info.isSimpleLinear()) {
         out.has_group_count_recip = true;
         out.group_count_recip = uint32_reciprocal(info.isMNK() ? groups_m : groups_n);
@@ -216,6 +223,11 @@ WalkOrderArgs compute_walk_order_args(const GEMMStrategy &strategy, const Common
         out.hilbert_uvd_recip = uint32_reciprocal(uvd);
         out.has_hilbert_bail = true;
         out.hilbert_bail = 1;
+    } else if (info.isBoustrophedon() && strip8) {
+        out.has_bslice = out.has_bthresh = true;
+        out.bslice = 0;
+        out.bthresh = shift;
+        out.bsource = "Xe2 strip8";
     } else if (info.isBoustrophedon()) {
         const double bias = double(info.wg[0] * info.unroll[0]) / double(info.wg[1] * info.unroll[1]);
         const double scale = case5_bslice_scale(hw, strategy);

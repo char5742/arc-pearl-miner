@@ -2,7 +2,11 @@
 
 MIT-licensed, **0% developer fee** Pearl miner built for **Intel Arc (XeHPG / Xe2)** GPUs on Intel's oneDNN `gemmstone` / `nGEN` systolic GEMM + in-register BLAKE3 engine, with native Windows IGCL power/clock telemetry and tuning.
 
-## Performance (Intel Arc B570)
+## B570 development build
+
+This branch packs four noise rows at a time, feeds eight lanes directly into the paired hash, and adjusts panel size at job changes. See [Xe2 measurements and reproduction](docs/xe2-verification.md) for the offline comparison, its limits and the Lean proofs. Live-pool results below apply only to the original release.
+
+## Original v0.1.0 performance (Intel Arc B570)
 
 Measured on an **Intel Arc B570 (18 Xe2-Cores, 144 XMX engines, 10 GB GDDR6)** at `Power Limit 85% / +175 MHz` (`2550 MHz`, `0.880 V`, `59°C` GPU / `60°C` VRAM, Windows 11):
 
@@ -20,15 +24,15 @@ Measured on an **Intel Arc B570 (18 Xe2-Cores, 144 XMX engines, 10 GB GDDR6)** a
 ## Intel Arc Architecture & Optimizations
 
 1. **Xe2 Early MSB Jackpot Rejection & Args-Load Overlap (`src/onednn/patches/xe2_arc_optimizations.patch`)**:
-   - In the fused own-tile BLAKE3 epilogue (`case5_blake3.cxx`), skips unused spatial-ID arithmetic and defers coordinate derivation until a share hits, allowing `emitTranspose8x16Xe2` to overlap the 128-byte `args` A64 load.
+   - The fused own-tile BLAKE3 epilogue defers coordinates until a share hits. The word-major path folds two 16-word blocks while loading the 128-byte arguments.
    - Branches out immediately when no lane satisfies `digest[7] <= bound[7]` (>99.999% of tiles), skipping words `0..6` comparisons, 8-lane coordinate muxing, and both predicated A64 stores (`ARC_EARLY_JUDGE=0` disables).
-2. **Xe2 N-Direction Boustrophedon Walk (`bslice = -8`)**:
-   - Pins 8 packed `B` column groups (`8 MiB`) in L2 cache while `A` streams through with explicit `+B64@64` prefetch, matching the asymmetric `B`-to-SLM / `A`-direct-register access pattern on Arc B-series GPUs (verified bijective on the host via `boustrophedon_pair_ok`).
+2. **Eight-column work-group walk**
+   - The B570 uses shifts and masks on aligned power-of-two heights. Other grids retain the general walk and its host bijection check.
 3. **Xe2 Prefetch, Masking & Milestone Gather Scheduling**:
    - Uses `@64` `A` prefetch distance, omits redundant double-masking (`dm`) on aligned Pearl panel grids, and enables `CASE5_XOR_GATHER_LATE` by default on Xe2 to separate milestone reduction from the pass-0 `dpas` boundary.
    - Supports panel batches up to `8192` tiles per dimension (`CP_ONEDNN_PERIOD_BATCH_MAX = 8192`).
 4. **Constant-Signal Packed-A Prep Kernel (`ocl_noisy_matrix_a_packed32_const`) & Zero-Copy Merkle**:
-   - Dedicated `P=32`, `16x32`-tiled OpenCL kernel using a bijective work-item-to-tile mapping (64-byte SIMD16 coalesced stores), uniform L1 `uint4` pair loads (1 barrier for all `K=4096`), zero `sig[]` SLM traffic, and zero runtime integer divisions (`3.49 ms`).
+   - The `P=32`, `16x32`-tiled OpenCL kernel uses four parallel byte differences per 32-bit operation. Packed B reuses the same arithmetic for its 64-column, crosspack-32 layout.
    - Reduces `d_a_subroots_` directly without an intermediate device copy (`merkle_finish_root_`).
 5. **Adaptive High-Resolution Low-CPU Panel Wait (Windows)**:
    - Uses an adaptive `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` bulk sleep + tight final poll instead of spinning a CPU core inside `clWaitForEvents`, and skips per-attempt progress thread creation on fast GPUs (`1.45%` host CPU; `ARC_BUSY_WAIT=1` restores spin-wait).
@@ -45,7 +49,7 @@ Requirements: Visual Studio 2022 Build Tools (MSVC x64), CMake 3.18+, Git, Rust 
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-`build.ps1` fetches pinned commits of `BLAKE3`, Khronos `OpenCL-Headers`, Intel `igcl_api.h` (SHA-256 verified), and Intel oneDNN `gemmstone`/`nGEN` into gitignored vendor directories, applies `src/onednn/patches/xe2_arc_optimizations.patch`, builds `arc-pearl-miner.exe` and `arc-tune.exe`, copies OpenCL kernels into `kernels/`, and runs CTest (`cp_pool_protocol`, `cp_tcp`, `cp_cli`).
+`build.ps1` fetches pinned dependencies into ignored vendor directories, builds the miner and tuning CLI, copies OpenCL kernels into `kernels/` and runs CTest. CMake applies the additional Xe2 patch to private build copies. GPU tests are opt-in.
 
 ## Quick Start
 
@@ -89,10 +93,10 @@ The HTTP API on `--api-port` exposes:
 
 ## Verification
 
-- **Unit Tests (CTest)**: `cp_pool_protocol`, `cp_tcp`, `cp_cli` (`3/3 PASS`).
+- CTest covers the protocol, TCP, CLI and panel planner. When Lean is found it also checks four proof files. `ARC_GPU_TESTS=ON` adds two offline B570 checks. The [two-step DPAS experiment](docs/xe2-budget.md) can be run entirely on the CPU.
 - **Byte-Exact OpenCL Prep Parity**: `CP_OCL_PREP_CHECK=1` verifies `ocl_noisy_matrix_a_packed32_const` matches the reference row-major kernel bit-for-bit across all `131072 × 4096` bytes.
 - **Full-Panel GPU-vs-CPU Digest Audit**: `CASE5_COOP_AUDIT=1` verifies `262,144 / 262,144` tile digests against the host BLAKE3 reference (`0` mismatches).
-- **Share Recall & Proof Verification**: Local Stratum v2 harness (`--verify`, `60` production `131072 × 131072` attempts) matched the theoretical hit rate (`63.3%` vs `63.2%`) uniformly across all 4 panels and all 8 sub-tile lanes with `0` verify failures, followed by `362 / 362` accepted live shares over an 11-hour continuous run.
+- The new [loopback replay](tools/xe2_replay.mjs) checks the received gzip proofs with the vendored verifier and rejects a changed-header control. It uses synthetic headers and sends no work to a public pool.
 
 ```powershell
 # Multi-job local Stratum verification
