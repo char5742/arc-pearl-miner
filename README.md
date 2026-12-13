@@ -93,7 +93,7 @@ The HTTP API on `--api-port` exposes:
 
 ## Verification
 
-- CTest covers the protocol, TCP, CLI and panel planner. When Lean is found it also checks five proof files. `ARC_GPU_TESTS=ON` adds two offline B570 checks. The [two-step DPAS experiment](docs/xe2-budget.md) runs on the CPU, and the [Xe2 dual-issue XMX+XVE (`dpas+dp4a`) study](docs/xe2-dual-issue.md) documents offline B570 rooflines, benchmarks, and Lean 4 proofs.
+- CTest covers the protocol, TCP, CLI and panel planner. When Lean is found it also checks six proof files. `ARC_GPU_TESTS=ON` adds two offline B570 checks. The [two-step DPAS experiment](docs/xe2-budget.md) runs on the CPU, the [Xe2 dual-issue XMX+XVE (`dpas+dp4a`) study](docs/xe2-dual-issue.md) documents offline B570 rooflines, and the [Xe2 graph-cycle `3×DPAS + DP4A` study](docs/xe2-graph-cycle.md) documents offline `h=2, w=64, K=2048` compression, Lean 4 proofs, and `zk-pow` V3 `PlainProof` verification.
 - **Byte-Exact OpenCL Prep Parity**: `CP_OCL_PREP_CHECK=1` verifies `ocl_noisy_matrix_a_packed32_const` matches the reference row-major kernel bit-for-bit across all `131072 × 4096` bytes.
 - **Full-Panel GPU-vs-CPU Digest Audit**: `CASE5_COOP_AUDIT=1` verifies `262,144 / 262,144` tile digests against the host BLAKE3 reference (`0` mismatches).
 - The new [loopback replay](tools/xe2_replay.mjs) checks the received gzip proofs with the vendored verifier and rejects a changed-header control. It uses synthetic headers and sends no work to a public pool.
