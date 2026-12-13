@@ -1,6 +1,7 @@
 //! Build plain_proof base64 for arc-pearl-miner (stock pearl-blake3 + zk-pow-compatible bincode).
 
 mod mining_config;
+mod plan_a_ffi;
 mod verify;
 mod witness;
 

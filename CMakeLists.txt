@@ -151,6 +151,7 @@ set(ARC_MINER_SOURCES
     src/igcl/arc_igcl.cpp
     ${CP_BLAKE3_SOURCES}
     src/onednn/cp_onednn_worker.cpp
+    src/onednn/plan_a_engine.cpp
     src/onednn/case33_gemm_onednn.cpp
     src/onednn/case5_gemm_launch.cpp
     src/onednn/case5_ngen_gemm.cpp
@@ -303,6 +304,7 @@ if(MSVC)
         src/onednn/case5_generator.cpp
         src/onednn/case5_ngen_gemm.cpp
         src/onednn/case5_kernel_select.cpp
+        src/onednn/plan_a_engine.cpp
         PROPERTIES COMPILE_OPTIONS "/bigobj;/Zm200")
     target_link_options(arc-pearl-miner PRIVATE /STACK:8388608)
     target_link_libraries(arc-pearl-miner PRIVATE ws2_32)

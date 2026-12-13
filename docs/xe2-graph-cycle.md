@@ -69,7 +69,17 @@ Selected Pareto schedule for `M = 524,288` (`max_l1 = 20`):
 1. **In-kernel `a0`-indirect overflow patching**: Compiles and runs on Xe2, but `r[a0.uw(0)]` causes GRF scoreboard flushes + serial dependent loads, regressing `1.35 ms` to `1.74–2.04 ms` (`0.79×`). Replaced by `h=2` clean-pair filtering (zero overflow branches in the GEMM kernel).
 2. **SLM-resident `E_AL` on-the-fly expansion**: Saturates SLM read ports and XVE transpose ops (`28.79 TMAC/s`, `0.327×` vs packed `A`).
 3. **Interleaved two-sided `E_AR` + `E_BL` elimination**: Mutating `B` edges on `E_AR` cycles destroys `E_BL` cycles faster than it saves `K` (`5/16` compressed vs `10/16` with pure `E_BL` elimination).
-4. **Live-pool integration & 2× target**: This PR delivers the standalone verified algorithm, Lean 4 proofs, GPU kernel, and `zk-pow` V3 proof bridge. It is **not** wired into the production Stratum worker loop (`src/onednn/cp_onednn_worker.cpp`), and `+6.7%` measured E2E (`+12.6%` projected at `M = 2^24`) does not double single-GPU dense revenue.
+4. **Production integration & solo B570 A/B (`ARC_PLAN_A=1` opt-in)**:
+   - The full Plan A pipeline (zero-alloc Rust `ZeroTreeCache` FFI in `rust/cp-proof-ffi/src/plan_a_ffi.rs`, `E_AR`-independent edge-weight cycle solver, GPU `E_AL`/`E_BR` generator, and `GraphCycleH2W64Fused` with fused in-register SIMD16 BLAKE3 + early MSB rejection in `src/onednn/plan_a_engine.cpp`) is wired into `arc-pearl-miner` behind opt-in `ARC_PLAN_A=1` and verified offline with `--mock --mock-diff 42/48 --verify --cert-version 3` (`[planA] verify OK`, `build=0.000s verify=0.002s`, `0` mismatches).
+   - **Solo B570 A/B measurement (no concurrent miner, `2550 MHz / 85% PL`)**:
+     - Production `K=4096, h=16, w=16` gemmstone (`ARC_PLAN_A=0`, PR #1): **`89.80–90.91 TMAC/s` steady-state** (`prep = 0.002s`, `scan = 0.774–0.784s`, `0.836–0.840 TH/W` live).
+     - Integrated Plan A `h=2, w=64, K=2048` (`ARC_PLAN_A=1`, `M=524,288, N=524,288`, `63` B-panels, `7/16` compressed): **`81.15 TMAC/s` (`ap=1`) / `75.59 TMAC/s` (`ap=2`, 20-attempt avg)** (`108.3 W`, `0.698 TH/W`, `init=352 ms`, `prep=2.4 ms`).
+     - Integrated Plan A `M=1,048,576, N=524,288` (`7/16` compressed): **`82.83 TMAC/s` (att 1) / `74.94 TMAC/s` (20-attempt avg)** (`init=437 ms`, `prep=3.6 ms`).
+   - **Why standalone Plan A beat its own `h=2, w=64` baseline (`+6.7%`) yet trails the production `K=4096` gemmstone kernel (`75.6` vs `90.0 TMAC/s`)**:
+     1. `h=2, w=64, K=2048` (`262,144` MACs/tile) invokes BLAKE3 **4× more often per MAC** than `16×16, K=4096` (`1,048,576` MACs/tile), and the epilogue currently uses `256` scalar `mov(1)` transpose ops.
+     2. Streaming `63` `8192×8192` panels (`~892 MB` `B`) with host syncs every `8` panels has higher launch/sync overhead and less L2 reuse than gemmstone's monolithic `65536×65536` panel (`89.9 TMAC/s` baseline vs `80–84 TMAC/s` hand-written nGEN baseline).
+   - Therefore, **`ARC_PLAN_A` defaults to `0`** (production live mining runs the faster `~90.0–90.4 TMAC/s` PR #1 gemmstone path), while `ARC_PLAN_A=1` remains available for offline testing and future `h=2, w=128` / vectorized-transpose optimization.
+   - Neither path reaches 2× single-GPU dense revenue.
 
 ## Formal Verification in Lean 4
 

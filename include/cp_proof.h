@@ -111,6 +111,46 @@ int cp_proof_verify(
     char* err,
     size_t err_cap);
 
+/* Plan A (Graph-Cycle 3xDPAS + DP4A, h=2, w=64, K=2048, r=128, V3 Salted) FFI. */
+typedef struct CpPlanAJob CpPlanAJob;
+typedef int (*CpPlanACancelFn)(void);
+
+/* Build cached all-zero Merkle tree + grind S_B dummy-column nonces in parallel.
+ * Returns 0 on ok, 1 on cancelled, -1 on error. */
+int cp_planA_init_job(
+    const uint8_t* header_76,
+    uint32_t m_rows,
+    uint32_t n_cols,
+    uint32_t grind_trials,
+    CpPlanACancelFn cancel_fn,
+    CpPlanAJob** out_job,
+    uint8_t b_seed_out[32],
+    uint32_t* e_bl_out,
+    uint64_t* best_b_nonce_out,
+    uint32_t best_ranks_out[16],
+    char* err,
+    size_t err_cap);
+
+/* Derive a_noise_seed[32] and E_AR[2048*2] for dummy_a_nonce in O(log M). */
+int cp_planA_derive_a(
+    const CpPlanAJob* job,
+    uint64_t dummy_a_nonce,
+    uint8_t a_seed_out[32],
+    uint32_t* e_ar_out);
+
+/* Build exact zk-pow V3 Salted PlainProof base64 for tile (t_rows, t_cols). */
+int cp_planA_build_proof_b64(
+    const CpPlanAJob* job,
+    uint64_t dummy_a_nonce,
+    uint32_t t_rows,
+    uint32_t t_cols,
+    char* out_b64,
+    size_t out_cap,
+    char* err,
+    size_t err_cap);
+
+void cp_planA_free_job(CpPlanAJob* job);
+
 #ifdef __cplusplus
 }
 #endif

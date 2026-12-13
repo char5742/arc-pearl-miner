@@ -10,12 +10,16 @@
 #include "cp_worker.h"
 #include "cp_api.h"
 #include "arc_igcl.hpp"
+#if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
+#include "plan_a_engine.hpp"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static CpShareQueue *g_share_queue = NULL;
+static int g_planA_last_outcome = CP_SHARE_OUTCOME_NONE;
 
 void cp_mine_init_host_buffers(void)
 {
@@ -52,6 +56,9 @@ void cp_mine_init_host_buffers(void)
 
 void cp_mine_free_host_buffers(void)
 {
+#if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
+    cp_planA_shutdown();
+#endif
     if (g_share_queue) {
         cp_share_queue_destroy(g_share_queue);
         g_share_queue = NULL;
@@ -64,6 +71,9 @@ void cp_mine_free_host_buffers(void)
 
 int cp_mine_last_share_outcome(void)
 {
+    if (g_planA_last_outcome != CP_SHARE_OUTCOME_NONE) {
+        return g_planA_last_outcome;
+    }
     if (!g_share_queue) {
         return CP_SHARE_OUTCOME_NONE;
     }
@@ -72,6 +82,18 @@ int cp_mine_last_share_outcome(void)
 
 int cp_mine_job(const uint8_t *header, int hlen, const char *job_id, const char *target_hex,
                 const uint32_t pool_tgt[8], uint32_t cert_version, int sock, int *msg_id) {
+    g_planA_last_outcome = CP_SHARE_OUTCOME_NONE;
+#if defined(CP_ENABLE_ONEDNN) && CP_ENABLE_ONEDNN
+    if (cp_planA_should_use(cert_version)) {
+        int planA_rc = cp_planA_mine_job(header, hlen, job_id, target_hex, pool_tgt,
+                                         cert_version, sock, msg_id, &g_planA_last_outcome);
+        if (planA_rc != CP_JOB_ERROR) {
+            return planA_rc;
+        }
+        fprintf(stderr, "[planA] falling back to stock onednn worker after error\n");
+        fflush(stderr);
+    }
+#endif
     int rc = CP_JOB_NONE;
     char job_key[320];
     char hdr_prefix[20];
